@@ -1,0 +1,679 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[french]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,booktabs,listings,xcolor,float,caption,pdflscape,microtype}
+\usepackage{tikz}
+\usetikzlibrary{shapes.multipart,shapes.misc,arrows.meta,calc,positioning}
+\usepackage[hidelinks]{hyperref}
+
+% ------------------------------------------------------------------
+% A COMPLETER : noms du binôme
+\newcommand{\auteurA}{Prénom1 NOM1}
+\newcommand{\auteurB}{Prénom2 NOM2}
+% ------------------------------------------------------------------
+
+\lstset{language=C++, basicstyle=\ttfamily\footnotesize, breaklines=true, frame=single,
+  numbers=left, numberstyle=\tiny\color{gray}, keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!40!black}, showstringspaces=false, tabsize=4, xleftmargin=1.5em}
+\captionsetup{font=small, labelfont=bf}
+\newcommand{\code}[1]{\texttt{#1}}
+\newenvironment{remarque}{\par\smallskip\noindent\textbf{Remarque.}\ }{\par\smallskip}
+
+\title{Projet PAP --- Courbes de Bézier et police de caractères\\[2pt]
+\large Polices de majuscules construites avec des courbes de Bézier et affichées avec SDL3}
+\author{\auteurA \and \auteurB}
+\date{ENSIIE 2A --- 2026-2027}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+%====================================================================
+\section{Introduction}
+Ce rapport présente notre projet du module PAP : dessiner les lettres majuscules de l'alphabet, sans sérif, à partir de courbes de Bézier, puis les afficher avec la bibliothèque SDL3. Trois polices sont demandées :
+\begin{enumerate}
+  \item une police dont seul le \emph{contour} des lettres est tracé en noir, dans un bitmap ;
+  \item une police dont l'\emph{intérieur} est aussi rempli en noir ;
+  \item une police dont les lettres sont remplies en noir et entourées, à l'extérieur, d'un \emph{contour rouge de deux pixels} (le style des sous-titres de films, lisible sur n'importe quelle image).
+\end{enumerate}
+Chaque police s'affiche dans sa propre fenêtre, grâce à une classe \code{Sdl} qui simplifie l'usage de SDL3.
+
+Les contraintes du sujet ont guidé tout le travail : code en C++ sans autre bibliothèque que SDL3 (qui ne sert qu'à l'affichage), compilation avec la seule commande
+\begin{lstlisting}[numbers=none]
+g++ -g -Wall -Wextra -o prog *.cpp $(pkg-config --cflags --libs sdl3)
+\end{lstlisting}
+(sans Makefile ni projet d'environnement de développement), fonctions de 50 lignes au plus, indentation uniforme et documentation au format Doxygen.
+
+%====================================================================
+\section{Rappels théoriques}
+\subsection{Courbes de Bézier linéaires et quadratiques}
+Une courbe de Bézier \emph{linéaire} est le segment $[P_0,P_1]$. Une courbe \emph{quadratique} est définie par deux extrémités $P_0$, $P_1$ et un point de contrôle $C$. Pour $t\in[0,1]$, on construit (figure~\ref{fig:casteljau}) :
+\[
+A_1=(1-t)P_0+tC,\qquad A_2=(1-t)C+tP_1,\qquad B(t)=(1-t)A_1+tA_2 .
+\]
+Le point $B(t)$ décrit la courbe quand $t$ varie. En développant, on retrouve la formule classique
+$B(t)=(1-t)^2P_0+2t(1-t)C+t^2P_1$. Notre programme n'utilise \emph{pas} cette formule pour tracer : il applique l'algorithme de de Casteljau décrit plus bas, comme le demande le sujet.
+
+\begin{remarque}
+Dans l'énoncé, la construction de $A_2$ mentionne « la distance entre $C_{12}$ et $P_1$ » ; il s'agit manifestement de $P_2$ (l'autre extrémité). Nous avons suivi la construction correcte.
+\end{remarque}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  \coordinate (P0) at (0,0);
+  \coordinate (C) at (3,4.2);
+  \coordinate (P1) at (6.2,0.6);
+  \coordinate (A1) at ($(P0)!0.4!(C)$);
+  \coordinate (A2) at ($(C)!0.4!(P1)$);
+  \coordinate (B) at ($(A1)!0.4!(A2)$);
+  \draw[gray, dashed] (P0) -- (C) -- (P1);
+  \draw[very thick, blue!70!black] (P0) .. controls ($(P0)!2/3!(C)$) and ($(P1)!2/3!(C)$) .. (P1);
+  \draw[red!80!black, thick] (A1) -- (A2);
+  \foreach \p/\n/\pos in {P0/P_0/below left, P1/P_1/below right, C/C/above, A1/A_1/left, A2/A_2/right, B/B(t)/below}
+    {\fill (\p) circle (2pt); \node[\pos] at (\p) {$\n$};}
+\end{tikzpicture}
+\caption{Construction du point $B(t)$ de la courbe de Bézier quadratique (ici $t=0{,}4$).}
+\label{fig:casteljau}
+\end{figure}
+
+\subsection{L'algorithme de de Casteljau}
+Le point $B(t)$ coupe la courbe en deux courbes de Bézier quadratiques : la première de points $(P_0,A_1,B)$, la seconde de points $(B,A_2,P_1)$. On peut donc tracer une courbe de façon récursive : tant que la courbe n'est pas « assez plate », on la coupe en deux avec $t=\tfrac12$ et on recommence sur chaque moitié ; sinon, on la remplace par un segment.
+
+\paragraph{Critère d'arrêt.} Une courbe est considérée comme plate quand les distances entre points consécutifs de son polygone de contrôle, $\|P_0C\|$ et $\|CP_1\|$, sont toutes deux inférieures ou égales à $\varepsilon$ (nous prenons $\varepsilon=0{,}5$ pixel). La courbe est alors contenue dans le triangle $P_0CP_1$, dont les côtés mesurent au plus $\varepsilon$, $\varepsilon$ et $2\varepsilon$ : on ne distingue plus la courbe de son segment.
+
+\paragraph{Terminaison.} Avec $t=\tfrac12$ on a $\|P_0A_1\|=\tfrac12\|P_0C\|$ et $\|A_1B\|=\tfrac12\|A_1A_2\|\le\tfrac14(\|P_0C\|+\|CP_1\|)$. Le plus long côté du polygone de contrôle est donc au moins divisé par deux à chaque coupure, et la profondeur de récursion ne dépasse pas $\lceil\log_2(L/\varepsilon)\rceil$, où $L$ est le plus long côté de départ. Par sécurité, nous bornons malgré tout la profondeur à 16.
+
+%====================================================================
+\section{Conception}
+\subsection{Vue d'ensemble}
+Le programme est découpé en classes ayant chacune un rôle précis (figure~\ref{fig:uml}, page~\pageref{fig:uml}) :
+\begin{itemize}
+  \item \textbf{Géométrie} : \code{Point}, \code{Bezier} (courbe), \code{Glyph} (contour d'une lettre), \code{Alphabet} (les 26 dessins) ;
+  \item \textbf{Pixels} : \code{Color}, \code{Bitmap} (rectangle de pixels), \code{Rasterizer} (lignes, remplissage, bordure) ;
+  \item \textbf{Polices} : \code{Font} (classe abstraite), \code{OutlineFont}, \code{FilledFont}, \code{BorderedFont} ;
+  \item \textbf{Affichage} : \code{Sdl} (une fenêtre SDL3), \code{AlphabetView} (une fenêtre montrant l'alphabet) ;
+  \item \code{main.cpp} : crée les trois polices et les trois fenêtres, puis attend la fermeture.
+\end{itemize}
+
+\subsection{Choix de conception}
+\paragraph{Une seule classe \code{Bezier}.} Les courbes linéaires et quadratiques s'utilisent de la même façon (on veut les couper et les tracer). Une seule classe, construite par deux fabriques statiques \code{Bezier::line} et \code{Bezier::quadratic}, évite une hiérarchie lourde ; un contour peut ainsi mêler librement segments et arcs.
+
+\paragraph{Dessins indépendants de la taille.} Chaque lettre est définie dans une grille abstraite où une majuscule mesure 100 unités de haut ; elle est agrandie au moment du rendu (\code{Glyph::flatten}). Un seul dessin sert donc pour toutes les tailles, ce qui est tout l'intérêt des polices vectorielles par rapport aux polices bitmaps évoquées dans le sujet.
+
+\paragraph{Description textuelle des glyphes.} Un contour se décrit par une courte chaîne : \code{M x y} (début d'un contour), \code{L x y} (segment), \code{Q cx cy x y} (courbe quadratique de point de contrôle $(c_x,c_y)$) et \code{Z} (fermeture). Cette notation, inspirée du format SVG, rend les 26 lettres lisibles et faciles à corriger ; elle est lue par une petite classe interne \code{PathReader} qui signale toute erreur par une exception.
+
+\paragraph{Patron de méthode pour les polices.} \code{Font::render} réalise tout ce qui est commun à toutes les polices (agrandir le glyphe, transformer les courbes en segments, créer le bitmap) puis appelle la méthode virtuelle \code{paint}, que chaque police redéfinit. La hiérarchie reflète la construction des styles : \code{FilledFont} \emph{ajoute} le remplissage à \code{OutlineFont}, et \code{BorderedFont} \emph{ajoute} la bordure rouge à \code{FilledFont}. Aucun code n'est dupliqué.
+
+\paragraph{Classe utilitaire \code{Rasterizer}.} Les algorithmes qui transforment des contours en pixels (ligne, remplissage, bordure) sont regroupés dans une classe de méthodes statiques, indépendante des polices et testable seule.
+
+\paragraph{La classe \code{Sdl}.} Une instance correspond à une fenêtre. SDL est initialisée à la création de la première fenêtre et fermée à la destruction de la dernière (compteur d'instances) ; toutes les ressources sont libérées par le destructeur (principe RAII), y compris quand la construction échoue à moitié. La classe garde en mémoire une image (un \code{Bitmap}) dans laquelle on dessine avec \code{clear} et \code{draw} ; \code{present} l'envoie à l'écran. Ainsi, seul \code{Sdl} connaît les fonctions de SDL : le reste du programme ne manipule que des \code{Bitmap}.
+
+\begin{landscape}
+\begin{figure}[p]
+\centering
+\tikzset{
+  class/.style={rectangle split, rectangle split parts=3, draw, font=\scriptsize, text width=5.5cm,
+    align=left, inner sep=2.5pt, rectangle split part fill={gray!22,white,white}},
+  inh/.style={-{Triangle[open,length=3.2mm,width=3.2mm]}, thick},
+  comp/.style={{Diamond[length=3.5mm,width=2.4mm]}-{Stealth[length=2.2mm]}, thick},
+  dep/.style={dashed, -{Stealth[length=2.4mm]}, thick},
+  lab/.style={font=\tiny, fill=white, inner sep=1pt}
+}
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+% ---- rangée 1
+\node[class, anchor=north] (Point) at (0,0) {\centering\textbf{Point} {\tiny «struct»}\nodepart{second}+ x, y : double\nodepart{third}+ lerp(a, b, t) : Point\\+ distance(a, b) : double};
+\node[class, anchor=north] (Bezier) at (7.0,0) {\centering\textbf{Bezier}\nodepart{second}- start\_, control\_, end\_ : Point\\- linear\_ : bool\nodepart{third}+ \underline{line}(from, to) : Bezier\\+ \underline{quadratic}(from, control, to) : Bezier\\+ split(t, left, right)\\+ isFlat(epsilon) : bool\\+ flatten(out, epsilon, depth)\\+ transformed(scale, dx, dy) : Bezier};
+\node[class, anchor=north] (Glyph) at (14.0,0) {\centering\textbf{Glyph}\nodepart{second}- width\_ : double\\- contours\_ : vector<vector<Bezier>>\nodepart{third}+ \underline{fromPath}(width, path) : Glyph\\+ addContour(contour)\\+ flatten(scale, dx, dy, epsilon) : Polygons\\+ width() : double};
+\node[class, anchor=north] (Alphabet) at (21.0,0) {\centering\textbf{Alphabet}\nodepart{second}- kDefinitions : GlyphDefinition[26]\nodepart{third}+ \underline{glyph}(c) : const Glyph\&\\+ \underline{letters}() : string\\+ \underline{contains}(c) : bool\\+ \underline{capHeight}() : double\\+ \underline{boxHeight}() : double};
+% ---- rangée 2
+\node[class, anchor=north] (Color) at (7.0,-5.9) {\centering\textbf{Color} {\tiny «struct»}\nodepart{second}+ r, g, b : unsigned char\nodepart{third}+ operator==(other) : bool\\+ \underline{black}(), \underline{white}(), \underline{red}() : Color};
+\node[class, anchor=north] (Bitmap) at (14.0,-5.9) {\centering\textbf{Bitmap}\nodepart{second}- width\_, height\_ : int\\- pixels\_ : vector<unsigned char>\nodepart{third}+ set(x, y, color)\\+ get(x, y) : Color\\+ fill(color)\\+ blit(source, x, y)\\+ data() : const unsigned char*};
+\node[class, anchor=north] (Font) at (21.0,-5.9) {\centering\textit{\textbf{Font}} {\tiny (abstraite)}\nodepart{second}\nodepart{third}+ render(c, height) : Bitmap\\+ \textit{name}() : string\\\# \textit{paint}(bitmap, contours)\\+ \underline{margin}() : int};
+\node[class, anchor=north] (AView) at (28.0,-5.9) {\centering\textbf{AlphabetView}\nodepart{second}- window\_ : unique\_ptr<Sdl>\nodepart{third}+ AlphabetView(font, letterHeight, x, y)\\+ present()\\+ windowHeight() : int\\- \underline{renderLetters}(font, h)\\- drawLetters(letters)};
+% ---- rangée 3
+\node[class, anchor=north] (Rast) at (14.0,-11.7) {\centering\textbf{Rasterizer} {\tiny (méthodes statiques)}\nodepart{second}\nodepart{third}+ drawLine(bitmap, x0, y0, x1, y1, color)\\+ drawPolygons(bitmap, polygons, color)\\+ fillPolygons(bitmap, polygons, color)\\+ addBorder(bitmap, inside, border, e)\\- crossings(polygons, y)\\- fillSpan(bitmap, row, xa, xb, color)};
+\node[class, anchor=north] (Outline) at (21.0,-11.7) {\centering\textbf{OutlineFont}\nodepart{second}\nodepart{third}+ name() : string\\\# paint(bitmap, contours)};
+\node[class, anchor=north] (Sdl) at (28.0,-11.7) {\centering\textbf{Sdl}\nodepart{second}- \underline{instances\_} : int\\- window\_ : SDL\_Window*\\- renderer\_ : SDL\_Renderer*\\- texture\_ : SDL\_Texture*\\- frame\_ : Bitmap\\- changed\_, counted\_ : bool\nodepart{third}+ Sdl(title, width, height, x, y)\\+ clear(color)\\+ draw(bitmap, x, y)\\+ present()\\+ \underline{pollEvents}() : bool\\+ \underline{delay}(ms)};
+\node[class, anchor=north] (Filled) at (21.0,-14.5) {\centering\textbf{FilledFont}\nodepart{second}\nodepart{third}+ name() : string\\\# paint(bitmap, contours)};
+\node[class, anchor=north] (Bordered) at (21.0,-17.3) {\centering\textbf{BorderedFont}\nodepart{second}\nodepart{third}+ name() : string\\+ \underline{borderThickness}() : int\\\# paint(bitmap, contours)};
+% ---- relations
+\draw[comp] (Bezier.west) -- node[lab, above]{3} (Point.east);
+\draw[comp] (Glyph.west) -- node[lab, above]{1..*} (Bezier.east);
+\draw[dep] (Alphabet.west) -- node[lab, above]{«crée»} (Glyph.east);
+\draw[dep] (Font.north) -- node[lab, right]{«utilise»} (Alphabet.south);
+\draw[dep] (Font.west) -- node[lab, above]{«crée»} (Bitmap.east);
+\draw[dep] (Bitmap.west) -- node[lab, above]{«utilise»} (Color.east);
+\draw[inh] (Outline.north) -- (Font.south);
+\draw[inh] (Filled.north) -- (Outline.south);
+\draw[inh] (Bordered.north) -- (Filled.south);
+\draw[dep] (Outline.west) -- node[lab, above]{«utilise»} (Rast.east |- Outline.west);
+\draw[dep] (Filled.west) -| ($(Rast.south)+(2.3,0)$);
+\draw[dep] (Bordered.west) -| ($(Rast.south)+(1.0,0)$);
+\draw[dep] (Rast.north) -- node[lab, right]{«dessine dans»} (Bitmap.south);
+\draw[dep] (AView.west) -- node[lab, above]{«utilise»} (Font.east);
+\draw[comp] (AView.south) -- node[lab, right]{1} (Sdl.north);
+\draw[comp] ($(Sdl.north west)+(0.8,0)$) -- ++(0,0.9) -| node[lab, near start, above]{frame\_ (1)} ($(Bitmap.south)+(2.2,0)$);
+\end{tikzpicture}}
+\caption{Diagramme UML des classes. Triangle creux : héritage ; losange plein : composition ; flèche en pointillés : dépendance (utilisation). Les méthodes soulignées sont statiques, les noms en italique sont abstraits. Le fichier \code{main.cpp} contient les fonctions \code{main}, \code{run} et \code{readHeight} ; il crée les trois polices et les trois \code{AlphabetView}.}
+\label{fig:uml}
+\end{figure}
+\end{landscape}
+
+%====================================================================
+\section{Réalisation}
+\subsection{Organisation des fichiers}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Fichiers & Contenu \\
+\midrule
+\code{Point.h}, \code{Color.h} & point 2D, couleur RGB \\
+\code{Bezier.h/.cpp} & courbes de Bézier, découpage de de Casteljau \\
+\code{Glyph.h/.cpp} & contour d'une lettre, lecture des descriptions \\
+\code{Alphabet.h/.cpp} & les 26 majuscules \\
+\code{Bitmap.h/.cpp} & rectangle de pixels \\
+\code{Rasterizer.h/.cpp} & ligne, remplissage, bordure \\
+\code{Font.h/.cpp}, \code{OutlineFont}, \code{FilledFont}, \code{BorderedFont} & les trois polices \\
+\code{Sdl.h/.cpp} & fenêtre SDL3 \\
+\code{AlphabetView.h/.cpp}, \code{main.cpp} & affichage et programme principal \\
+\code{Doxyfile} & génération de la documentation \\
+\bottomrule
+\end{tabular}
+\caption{Les fichiers du projet (tous dans un seul répertoire, sans sous-répertoire).}
+\end{table}
+
+\subsection{Tracé d'une courbe}
+La méthode \code{split} applique exactement la construction de la figure~\ref{fig:casteljau} et \code{flatten} réalise la récursion décrite plus haut :
+\begin{lstlisting}
+void Bezier::split(double t, Bezier &left, Bezier &right) const
+{
+    if (linear_)
+    {
+        Point middle = lerp(start_, end_, t);
+        left = Bezier::line(start_, middle);
+        right = Bezier::line(middle, end_);
+        return;
+    }
+    /* A1 est sur [P0, C], A2 est sur [C, P1], B est sur [A1, A2]. */
+    Point a1 = lerp(start_, control_, t);
+    Point a2 = lerp(control_, end_, t);
+    Point b = lerp(a1, a2, t);
+    left = Bezier::quadratic(start_, a1, b);
+    right = Bezier::quadratic(b, a2, end_);
+}
+
+void Bezier::flatten(Polygon &out, double epsilon, int depth) const
+{
+    if (depth >= kMaxDepth || isFlat(epsilon))
+    {
+        out.push_back(end_);
+        return;
+    }
+    Bezier left;
+    Bezier right;
+    split(0.5, left, right);
+    left.flatten(out, epsilon, depth + 1);
+    right.flatten(out, epsilon, depth + 1);
+}
+\end{lstlisting}
+Les points obtenus pour tous les contours forment un \code{Polygon} (liste de points) ; l'ensemble des contours d'une lettre est un \code{Polygons}.
+
+\subsection{Les lettres}
+Les 26 lettres sont définies dans \code{Alphabet.cpp}. Les montants verticaux mesurent 16 unités, les barres horizontales 14, et la hauteur d'une majuscule est de 100. Les angles arrondis sont obtenus avec une courbe quadratique dont le point de contrôle est placé au « coin » : par exemple, pour le « O », l'arc de $(33,0)$ à $(66,50)$ de point de contrôle $(66,0)$ passe, à mi-parcours, par $\tfrac14P_0+\tfrac12C+\tfrac14P_1=(57{,}75;\,12{,}5)$, soit environ $2{,}5$ unités d'une véritable ellipse : l'écart est invisible aux tailles utilisées. L'énoncé évoque huit courbes pour un cercle ; nous utilisons quatre courbes par ellipse, ce qui donne à toutes les lettres arrondies (C, D, G, O, Q, U\dots) le même style.
+
+Le « S », trop difficile à placer à la main, a été obtenu en décalant de $\pm 7{,}5$ unités de part et d'autre une courbe centrale de six arcs ; les coordonnées calculées ont ensuite été recopiées dans la table.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\fill[gray!22, even odd rule] 
+  (0.000,-0.000) -- (1.598,-0.000) .. controls (2.350,-0.000) and (2.726,-0.407) .. (2.726,-1.222) .. controls (2.726,-1.911) and (2.444,-2.334) .. (1.880,-2.491) -- (2.914,-4.700) -- (2.021,-4.700) -- (1.175,-2.679) -- (0.752,-2.679) -- (0.752,-4.700) -- (0.000,-4.700) -- cycle
+  (0.752,-0.658) -- (1.457,-0.658) .. controls (1.802,-0.658) and (1.974,-0.885) .. (1.974,-1.339) .. controls (1.974,-1.794) and (1.802,-2.021) .. (1.457,-2.021) -- (0.752,-2.021) -- cycle
+;
+\draw[thick, even odd rule] 
+  (0.000,-0.000) -- (1.598,-0.000) .. controls (2.350,-0.000) and (2.726,-0.407) .. (2.726,-1.222) .. controls (2.726,-1.911) and (2.444,-2.334) .. (1.880,-2.491) -- (2.914,-4.700) -- (2.021,-4.700) -- (1.175,-2.679) -- (0.752,-2.679) -- (0.752,-4.700) -- (0.000,-4.700) -- cycle
+  (0.752,-0.658) -- (1.457,-0.658) .. controls (1.802,-0.658) and (1.974,-0.885) .. (1.974,-1.339) .. controls (1.974,-1.794) and (1.802,-2.021) .. (1.457,-2.021) -- (0.752,-2.021) -- cycle
+;
+\draw[blue!60, dashed, thin] (1.598,-0.000) -- (2.726,-0.000) -- (2.726,-1.222);
+\draw[blue!60, dashed, thin] (2.726,-1.222) -- (2.726,-2.256) -- (1.880,-2.491);
+\draw[blue!60, dashed, thin] (1.457,-0.658) -- (1.974,-0.658) -- (1.974,-1.339);
+\draw[blue!60, dashed, thin] (1.974,-1.339) -- (1.974,-2.021) -- (1.457,-2.021);
+\node[blue, cross out, draw, inner sep=1.4pt, line width=0.6pt] at (2.726,-0.000) {};
+\node[blue, cross out, draw, inner sep=1.4pt, line width=0.6pt] at (2.726,-2.256) {};
+\node[blue, cross out, draw, inner sep=1.4pt, line width=0.6pt] at (1.974,-0.658) {};
+\node[blue, cross out, draw, inner sep=1.4pt, line width=0.6pt] at (1.974,-2.021) {};
+\fill[red!80!black] (0.000,-0.000) circle (1.1pt);
+\fill[red!80!black] (1.598,-0.000) circle (1.1pt);
+\fill[red!80!black] (2.726,-1.222) circle (1.1pt);
+\fill[red!80!black] (1.880,-2.491) circle (1.1pt);
+\fill[red!80!black] (2.914,-4.700) circle (1.1pt);
+\fill[red!80!black] (2.021,-4.700) circle (1.1pt);
+\fill[red!80!black] (1.175,-2.679) circle (1.1pt);
+\fill[red!80!black] (0.752,-2.679) circle (1.1pt);
+\fill[red!80!black] (0.752,-4.700) circle (1.1pt);
+\fill[red!80!black] (0.000,-4.700) circle (1.1pt);
+\fill[red!80!black] (0.752,-0.658) circle (1.1pt);
+\fill[red!80!black] (1.457,-0.658) circle (1.1pt);
+\fill[red!80!black] (1.974,-1.339) circle (1.1pt);
+\fill[red!80!black] (1.457,-2.021) circle (1.1pt);
+\fill[red!80!black] (0.752,-2.021) circle (1.1pt);
+\end{tikzpicture}
+\caption{Le glyphe « R » : deux contours (l'extérieur et le trou), en gris l'intérieur selon la règle pair-impair, en rouge les extrémités des courbes, en bleu les points de contrôle.}
+\label{fig:glyph}
+\end{figure}
+
+\subsection{Contour : l'algorithme de Bresenham}
+Le contour est tracé segment par segment avec l'algorithme de Bresenham, qui n'utilise que des entiers : on avance d'un pixel en $x$ ou en $y$ selon le signe d'une variable d'erreur. Chaque point réel est associé au pixel qui le contient (partie entière). Le trait fait un pixel d'épaisseur, comme demandé pour la première police.
+
+\subsection{Remplissage : règle pair-impair}
+Pour chaque ligne de pixels, on prend l'ordonnée $y$ du centre de la ligne et l'on cherche où elle croise les segments des contours ; on trie les abscisses, puis on colorie les pixels entre la 1\textsuperscript{re} et la 2\textsuperscript{e} abscisse, entre la 3\textsuperscript{e} et la 4\textsuperscript{e}, etc. Un point est donc « dedans » s'il est à l'intérieur d'un nombre impair de contours : le trou d'un « O » ou d'un « A » reste vide.
+\begin{lstlisting}
+std::vector<double> Rasterizer::crossings(const Polygons &polygons, double y)
+{
+    std::vector<double> xs;
+    for (size_t i = 0; i < polygons.size(); ++i)
+    {
+        const Polygon &polygon = polygons[i];
+        for (size_t j = 0; j < polygon.size(); ++j)
+        {
+            const Point &a = polygon[j];
+            const Point &b = polygon[(j + 1) % polygon.size()];
+            double top = std::min(a.y, b.y);
+            double bottom = std::max(a.y, b.y);
+            if (top <= y && y < bottom)
+            {
+                xs.push_back(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+            }
+        }
+    }
+    std::sort(xs.begin(), xs.end());
+    return xs;
+}
+
+void Rasterizer::fillPolygons(Bitmap &bitmap, const Polygons &polygons, const Color &color)
+{
+    for (int row = 0; row < bitmap.height(); ++row)
+    {
+        std::vector<double> xs = crossings(polygons, row + 0.5);
+        for (size_t i = 0; i + 1 < xs.size(); i += 2)
+        {
+            fillSpan(bitmap, row, xs[i], xs[i + 1], color);
+        }
+    }
+}
+\end{lstlisting}
+Un segment est compté quand $\min(a_y,b_y)\le y<\max(a_y,b_y)$ : l'intervalle est fermé en haut et ouvert en bas, ce qui évite de compter deux fois un sommet partagé par deux segments.
+
+\subsection{Bordure rouge de deux pixels}
+Une fois la lettre noire dessinée, tout pixel qui n'est pas noir mais qui se trouve à une distance inférieure ou égale à 2 d'un pixel noir devient rouge : pour chaque pixel noir, on teste les voisins $(dx,dy)$ avec $dx^2+dy^2\le 4$. On obtient ainsi exactement deux pixels de bordure sur les bords verticaux et horizontaux, et une bordure régulière sur les diagonales et les courbes. Elle apparaît aussi à l'intérieur des trous (par exemple dans le « O »), ce qui est voulu : ce sont aussi des bords de la lettre. Chaque bitmap est entouré d'une marge blanche de 4 pixels (\code{Font::margin}) pour que la bordure ne soit jamais coupée.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{scope}[shift={(0.000,0)}]
+\draw[gray!60, very thin] (0,0) rectangle (2.106,3.432);
+\fill[black] (0.312,3.120) rectangle (1.404,3.042);
+\fill[black] (0.312,3.042) rectangle (0.390,2.964);
+\fill[black] (1.404,3.042) rectangle (1.560,2.964);
+\fill[black] (0.312,2.964) rectangle (0.390,2.886);
+\fill[black] (1.560,2.964) rectangle (1.638,2.886);
+\fill[black] (0.312,2.886) rectangle (0.390,2.808);
+\fill[black] (1.560,2.886) rectangle (1.638,2.808);
+\fill[black] (0.312,2.808) rectangle (0.390,2.730);
+\fill[black] (0.624,2.808) rectangle (1.248,2.730);
+\fill[black] (1.560,2.808) rectangle (1.638,2.730);
+\fill[black] (0.312,2.730) rectangle (0.390,2.652);
+\fill[black] (0.624,2.730) rectangle (0.702,2.652);
+\fill[black] (1.170,2.730) rectangle (1.326,2.652);
+\fill[black] (1.638,2.730) rectangle (1.716,2.652);
+\fill[black] (0.312,2.652) rectangle (0.390,2.574);
+\fill[black] (0.624,2.652) rectangle (0.702,2.574);
+\fill[black] (1.248,2.652) rectangle (1.326,2.574);
+\fill[black] (1.638,2.652) rectangle (1.716,2.574);
+\fill[black] (0.312,2.574) rectangle (0.390,2.496);
+\fill[black] (0.624,2.574) rectangle (0.702,2.496);
+\fill[black] (1.248,2.574) rectangle (1.326,2.496);
+\fill[black] (1.638,2.574) rectangle (1.716,2.496);
+\fill[black] (0.312,2.496) rectangle (0.390,2.418);
+\fill[black] (0.624,2.496) rectangle (0.702,2.418);
+\fill[black] (1.248,2.496) rectangle (1.326,2.418);
+\fill[black] (1.638,2.496) rectangle (1.716,2.418);
+\fill[black] (0.312,2.418) rectangle (0.390,2.340);
+\fill[black] (0.624,2.418) rectangle (0.702,2.340);
+\fill[black] (1.248,2.418) rectangle (1.326,2.340);
+\fill[black] (1.638,2.418) rectangle (1.716,2.340);
+\fill[black] (0.312,2.340) rectangle (0.390,2.262);
+\fill[black] (0.624,2.340) rectangle (0.702,2.262);
+\fill[black] (1.248,2.340) rectangle (1.326,2.262);
+\fill[black] (1.638,2.340) rectangle (1.716,2.262);
+\fill[black] (0.312,2.262) rectangle (0.390,2.184);
+\fill[black] (0.624,2.262) rectangle (0.702,2.184);
+\fill[black] (1.170,2.262) rectangle (1.326,2.184);
+\fill[black] (1.560,2.262) rectangle (1.638,2.184);
+\fill[black] (0.312,2.184) rectangle (0.390,2.106);
+\fill[black] (0.624,2.184) rectangle (1.248,2.106);
+\fill[black] (1.560,2.184) rectangle (1.638,2.106);
+\fill[black] (0.312,2.106) rectangle (0.390,2.028);
+\fill[black] (1.482,2.106) rectangle (1.638,2.028);
+\fill[black] (0.312,2.028) rectangle (0.390,1.950);
+\fill[black] (1.404,2.028) rectangle (1.560,1.950);
+\fill[black] (0.312,1.950) rectangle (0.390,1.872);
+\fill[black] (1.248,1.950) rectangle (1.404,1.872);
+\fill[black] (0.312,1.872) rectangle (0.390,1.794);
+\fill[black] (1.248,1.872) rectangle (1.326,1.794);
+\fill[black] (0.312,1.794) rectangle (0.390,1.716);
+\fill[black] (0.624,1.794) rectangle (0.936,1.716);
+\fill[black] (1.326,1.794) rectangle (1.404,1.716);
+\fill[black] (0.312,1.716) rectangle (0.390,1.638);
+\fill[black] (0.624,1.716) rectangle (0.702,1.638);
+\fill[black] (0.858,1.716) rectangle (0.936,1.638);
+\fill[black] (1.326,1.716) rectangle (1.404,1.638);
+\fill[black] (0.312,1.638) rectangle (0.390,1.560);
+\fill[black] (0.624,1.638) rectangle (0.702,1.560);
+\fill[black] (0.936,1.638) rectangle (1.014,1.560);
+\fill[black] (1.404,1.638) rectangle (1.482,1.560);
+\fill[black] (0.312,1.560) rectangle (0.390,1.482);
+\fill[black] (0.624,1.560) rectangle (0.702,1.482);
+\fill[black] (0.936,1.560) rectangle (1.014,1.482);
+\fill[black] (1.404,1.560) rectangle (1.482,1.482);
+\fill[black] (0.312,1.482) rectangle (0.390,1.404);
+\fill[black] (0.624,1.482) rectangle (0.702,1.404);
+\fill[black] (1.014,1.482) rectangle (1.092,1.404);
+\fill[black] (1.404,1.482) rectangle (1.482,1.404);
+\fill[black] (0.312,1.404) rectangle (0.390,1.326);
+\fill[black] (0.624,1.404) rectangle (0.702,1.326);
+\fill[black] (1.014,1.404) rectangle (1.092,1.326);
+\fill[black] (1.482,1.404) rectangle (1.560,1.326);
+\fill[black] (0.312,1.326) rectangle (0.390,1.248);
+\fill[black] (0.624,1.326) rectangle (0.702,1.248);
+\fill[black] (1.014,1.326) rectangle (1.092,1.248);
+\fill[black] (1.482,1.326) rectangle (1.560,1.248);
+\fill[black] (0.312,1.248) rectangle (0.390,1.170);
+\fill[black] (0.624,1.248) rectangle (0.702,1.170);
+\fill[black] (1.092,1.248) rectangle (1.170,1.170);
+\fill[black] (1.560,1.248) rectangle (1.638,1.170);
+\fill[black] (0.312,1.170) rectangle (0.390,1.092);
+\fill[black] (0.624,1.170) rectangle (0.702,1.092);
+\fill[black] (1.092,1.170) rectangle (1.170,1.092);
+\fill[black] (1.560,1.170) rectangle (1.638,1.092);
+\fill[black] (0.312,1.092) rectangle (0.390,1.014);
+\fill[black] (0.624,1.092) rectangle (0.702,1.014);
+\fill[black] (1.092,1.092) rectangle (1.170,1.014);
+\fill[black] (1.560,1.092) rectangle (1.638,1.014);
+\fill[black] (0.312,1.014) rectangle (0.390,0.936);
+\fill[black] (0.624,1.014) rectangle (0.702,0.936);
+\fill[black] (1.170,1.014) rectangle (1.248,0.936);
+\fill[black] (1.638,1.014) rectangle (1.716,0.936);
+\fill[black] (0.312,0.936) rectangle (0.390,0.858);
+\fill[black] (0.624,0.936) rectangle (0.702,0.858);
+\fill[black] (1.170,0.936) rectangle (1.248,0.858);
+\fill[black] (1.638,0.936) rectangle (1.716,0.858);
+\fill[black] (0.312,0.858) rectangle (0.390,0.780);
+\fill[black] (0.624,0.858) rectangle (0.702,0.780);
+\fill[black] (1.248,0.858) rectangle (1.326,0.780);
+\fill[black] (1.716,0.858) rectangle (1.794,0.780);
+\fill[black] (0.312,0.780) rectangle (0.702,0.702);
+\fill[black] (1.248,0.780) rectangle (1.794,0.702);
+\end{scope}
+\begin{scope}[shift={(3.206,0)}]
+\draw[gray!60, very thin] (0,0) rectangle (2.106,3.432);
+\fill[black] (0.312,3.120) rectangle (1.404,3.042);
+\fill[black] (0.312,3.042) rectangle (1.560,2.964);
+\fill[black] (0.312,2.964) rectangle (1.638,2.886);
+\fill[black] (0.312,2.886) rectangle (1.638,2.808);
+\fill[black] (0.312,2.808) rectangle (1.638,2.730);
+\fill[black] (0.312,2.730) rectangle (0.702,2.652);
+\fill[black] (1.170,2.730) rectangle (1.716,2.652);
+\fill[black] (0.312,2.652) rectangle (0.702,2.574);
+\fill[black] (1.248,2.652) rectangle (1.716,2.574);
+\fill[black] (0.312,2.574) rectangle (0.702,2.496);
+\fill[black] (1.248,2.574) rectangle (1.716,2.496);
+\fill[black] (0.312,2.496) rectangle (0.702,2.418);
+\fill[black] (1.248,2.496) rectangle (1.716,2.418);
+\fill[black] (0.312,2.418) rectangle (0.702,2.340);
+\fill[black] (1.248,2.418) rectangle (1.716,2.340);
+\fill[black] (0.312,2.340) rectangle (0.702,2.262);
+\fill[black] (1.248,2.340) rectangle (1.716,2.262);
+\fill[black] (0.312,2.262) rectangle (0.702,2.184);
+\fill[black] (1.170,2.262) rectangle (1.638,2.184);
+\fill[black] (0.312,2.184) rectangle (1.638,2.106);
+\fill[black] (0.312,2.106) rectangle (1.638,2.028);
+\fill[black] (0.312,2.028) rectangle (1.560,1.950);
+\fill[black] (0.312,1.950) rectangle (1.404,1.872);
+\fill[black] (0.312,1.872) rectangle (1.326,1.794);
+\fill[black] (0.312,1.794) rectangle (1.404,1.716);
+\fill[black] (0.312,1.716) rectangle (0.702,1.638);
+\fill[black] (0.858,1.716) rectangle (1.404,1.638);
+\fill[black] (0.312,1.638) rectangle (0.702,1.560);
+\fill[black] (0.936,1.638) rectangle (1.482,1.560);
+\fill[black] (0.312,1.560) rectangle (0.702,1.482);
+\fill[black] (0.936,1.560) rectangle (1.482,1.482);
+\fill[black] (0.312,1.482) rectangle (0.702,1.404);
+\fill[black] (1.014,1.482) rectangle (1.482,1.404);
+\fill[black] (0.312,1.404) rectangle (0.702,1.326);
+\fill[black] (1.014,1.404) rectangle (1.560,1.326);
+\fill[black] (0.312,1.326) rectangle (0.702,1.248);
+\fill[black] (1.014,1.326) rectangle (1.560,1.248);
+\fill[black] (0.312,1.248) rectangle (0.702,1.170);
+\fill[black] (1.092,1.248) rectangle (1.638,1.170);
+\fill[black] (0.312,1.170) rectangle (0.702,1.092);
+\fill[black] (1.092,1.170) rectangle (1.638,1.092);
+\fill[black] (0.312,1.092) rectangle (0.702,1.014);
+\fill[black] (1.092,1.092) rectangle (1.638,1.014);
+\fill[black] (0.312,1.014) rectangle (0.702,0.936);
+\fill[black] (1.170,1.014) rectangle (1.716,0.936);
+\fill[black] (0.312,0.936) rectangle (0.702,0.858);
+\fill[black] (1.170,0.936) rectangle (1.716,0.858);
+\fill[black] (0.312,0.858) rectangle (0.702,0.780);
+\fill[black] (1.248,0.858) rectangle (1.794,0.780);
+\fill[black] (0.312,0.780) rectangle (0.702,0.702);
+\fill[black] (1.248,0.780) rectangle (1.794,0.702);
+\end{scope}
+\begin{scope}[shift={(6.412,0)}]
+\draw[gray!60, very thin] (0,0) rectangle (2.106,3.432);
+\fill[red] (0.312,3.276) rectangle (1.404,3.198);
+\fill[red] (0.234,3.198) rectangle (1.560,3.120);
+\fill[red] (0.156,3.120) rectangle (0.312,3.042);
+\fill[black] (0.312,3.120) rectangle (1.404,3.042);
+\fill[red] (1.404,3.120) rectangle (1.638,3.042);
+\fill[red] (0.156,3.042) rectangle (0.312,2.964);
+\fill[black] (0.312,3.042) rectangle (1.560,2.964);
+\fill[red] (1.560,3.042) rectangle (1.716,2.964);
+\fill[red] (0.156,2.964) rectangle (0.312,2.886);
+\fill[black] (0.312,2.964) rectangle (1.638,2.886);
+\fill[red] (1.638,2.964) rectangle (1.794,2.886);
+\fill[red] (0.156,2.886) rectangle (0.312,2.808);
+\fill[black] (0.312,2.886) rectangle (1.638,2.808);
+\fill[red] (1.638,2.886) rectangle (1.794,2.808);
+\fill[red] (0.156,2.808) rectangle (0.312,2.730);
+\fill[black] (0.312,2.808) rectangle (1.638,2.730);
+\fill[red] (1.638,2.808) rectangle (1.794,2.730);
+\fill[red] (0.156,2.730) rectangle (0.312,2.652);
+\fill[black] (0.312,2.730) rectangle (0.702,2.652);
+\fill[red] (0.702,2.730) rectangle (1.170,2.652);
+\fill[black] (1.170,2.730) rectangle (1.716,2.652);
+\fill[red] (1.716,2.730) rectangle (1.872,2.652);
+\fill[red] (0.156,2.652) rectangle (0.312,2.574);
+\fill[black] (0.312,2.652) rectangle (0.702,2.574);
+\fill[red] (0.702,2.652) rectangle (1.248,2.574);
+\fill[black] (1.248,2.652) rectangle (1.716,2.574);
+\fill[red] (1.716,2.652) rectangle (1.872,2.574);
+\fill[red] (0.156,2.574) rectangle (0.312,2.496);
+\fill[black] (0.312,2.574) rectangle (0.702,2.496);
+\fill[red] (0.702,2.574) rectangle (0.858,2.496);
+\fill[red] (1.092,2.574) rectangle (1.248,2.496);
+\fill[black] (1.248,2.574) rectangle (1.716,2.496);
+\fill[red] (1.716,2.574) rectangle (1.872,2.496);
+\fill[red] (0.156,2.496) rectangle (0.312,2.418);
+\fill[black] (0.312,2.496) rectangle (0.702,2.418);
+\fill[red] (0.702,2.496) rectangle (0.858,2.418);
+\fill[red] (1.092,2.496) rectangle (1.248,2.418);
+\fill[black] (1.248,2.496) rectangle (1.716,2.418);
+\fill[red] (1.716,2.496) rectangle (1.872,2.418);
+\fill[red] (0.156,2.418) rectangle (0.312,2.340);
+\fill[black] (0.312,2.418) rectangle (0.702,2.340);
+\fill[red] (0.702,2.418) rectangle (0.858,2.340);
+\fill[red] (1.092,2.418) rectangle (1.248,2.340);
+\fill[black] (1.248,2.418) rectangle (1.716,2.340);
+\fill[red] (1.716,2.418) rectangle (1.872,2.340);
+\fill[red] (0.156,2.340) rectangle (0.312,2.262);
+\fill[black] (0.312,2.340) rectangle (0.702,2.262);
+\fill[red] (0.702,2.340) rectangle (1.248,2.262);
+\fill[black] (1.248,2.340) rectangle (1.716,2.262);
+\fill[red] (1.716,2.340) rectangle (1.872,2.262);
+\fill[red] (0.156,2.262) rectangle (0.312,2.184);
+\fill[black] (0.312,2.262) rectangle (0.702,2.184);
+\fill[red] (0.702,2.262) rectangle (1.170,2.184);
+\fill[black] (1.170,2.262) rectangle (1.638,2.184);
+\fill[red] (1.638,2.262) rectangle (1.794,2.184);
+\fill[red] (0.156,2.184) rectangle (0.312,2.106);
+\fill[black] (0.312,2.184) rectangle (1.638,2.106);
+\fill[red] (1.638,2.184) rectangle (1.794,2.106);
+\fill[red] (0.156,2.106) rectangle (0.312,2.028);
+\fill[black] (0.312,2.106) rectangle (1.638,2.028);
+\fill[red] (1.638,2.106) rectangle (1.794,2.028);
+\fill[red] (0.156,2.028) rectangle (0.312,1.950);
+\fill[black] (0.312,2.028) rectangle (1.560,1.950);
+\fill[red] (1.560,2.028) rectangle (1.716,1.950);
+\fill[red] (0.156,1.950) rectangle (0.312,1.872);
+\fill[black] (0.312,1.950) rectangle (1.404,1.872);
+\fill[red] (1.404,1.950) rectangle (1.638,1.872);
+\fill[red] (0.156,1.872) rectangle (0.312,1.794);
+\fill[black] (0.312,1.872) rectangle (1.326,1.794);
+\fill[red] (1.326,1.872) rectangle (1.560,1.794);
+\fill[red] (0.156,1.794) rectangle (0.312,1.716);
+\fill[black] (0.312,1.794) rectangle (1.404,1.716);
+\fill[red] (1.404,1.794) rectangle (1.560,1.716);
+\fill[red] (0.156,1.716) rectangle (0.312,1.638);
+\fill[black] (0.312,1.716) rectangle (0.702,1.638);
+\fill[red] (0.702,1.716) rectangle (0.858,1.638);
+\fill[black] (0.858,1.716) rectangle (1.404,1.638);
+\fill[red] (1.404,1.716) rectangle (1.560,1.638);
+\fill[red] (0.156,1.638) rectangle (0.312,1.560);
+\fill[black] (0.312,1.638) rectangle (0.702,1.560);
+\fill[red] (0.702,1.638) rectangle (0.936,1.560);
+\fill[black] (0.936,1.638) rectangle (1.482,1.560);
+\fill[red] (1.482,1.638) rectangle (1.638,1.560);
+\fill[red] (0.156,1.560) rectangle (0.312,1.482);
+\fill[black] (0.312,1.560) rectangle (0.702,1.482);
+\fill[red] (0.702,1.560) rectangle (0.936,1.482);
+\fill[black] (0.936,1.560) rectangle (1.482,1.482);
+\fill[red] (1.482,1.560) rectangle (1.638,1.482);
+\fill[red] (0.156,1.482) rectangle (0.312,1.404);
+\fill[black] (0.312,1.482) rectangle (0.702,1.404);
+\fill[red] (0.702,1.482) rectangle (1.014,1.404);
+\fill[black] (1.014,1.482) rectangle (1.482,1.404);
+\fill[red] (1.482,1.482) rectangle (1.638,1.404);
+\fill[red] (0.156,1.404) rectangle (0.312,1.326);
+\fill[black] (0.312,1.404) rectangle (0.702,1.326);
+\fill[red] (0.702,1.404) rectangle (1.014,1.326);
+\fill[black] (1.014,1.404) rectangle (1.560,1.326);
+\fill[red] (1.560,1.404) rectangle (1.716,1.326);
+\fill[red] (0.156,1.326) rectangle (0.312,1.248);
+\fill[black] (0.312,1.326) rectangle (0.702,1.248);
+\fill[red] (0.702,1.326) rectangle (1.014,1.248);
+\fill[black] (1.014,1.326) rectangle (1.560,1.248);
+\fill[red] (1.560,1.326) rectangle (1.716,1.248);
+\fill[red] (0.156,1.248) rectangle (0.312,1.170);
+\fill[black] (0.312,1.248) rectangle (0.702,1.170);
+\fill[red] (0.702,1.248) rectangle (0.858,1.170);
+\fill[red] (0.936,1.248) rectangle (1.092,1.170);
+\fill[black] (1.092,1.248) rectangle (1.638,1.170);
+\fill[red] (1.638,1.248) rectangle (1.794,1.170);
+\fill[red] (0.156,1.170) rectangle (0.312,1.092);
+\fill[black] (0.312,1.170) rectangle (0.702,1.092);
+\fill[red] (0.702,1.170) rectangle (0.858,1.092);
+\fill[red] (0.936,1.170) rectangle (1.092,1.092);
+\fill[black] (1.092,1.170) rectangle (1.638,1.092);
+\fill[red] (1.638,1.170) rectangle (1.794,1.092);
+\fill[red] (0.156,1.092) rectangle (0.312,1.014);
+\fill[black] (0.312,1.092) rectangle (0.702,1.014);
+\fill[red] (0.702,1.092) rectangle (0.858,1.014);
+\fill[red] (0.936,1.092) rectangle (1.092,1.014);
+\fill[black] (1.092,1.092) rectangle (1.638,1.014);
+\fill[red] (1.638,1.092) rectangle (1.794,1.014);
+\fill[red] (0.156,1.014) rectangle (0.312,0.936);
+\fill[black] (0.312,1.014) rectangle (0.702,0.936);
+\fill[red] (0.702,1.014) rectangle (0.858,0.936);
+\fill[red] (1.014,1.014) rectangle (1.170,0.936);
+\fill[black] (1.170,1.014) rectangle (1.716,0.936);
+\fill[red] (1.716,1.014) rectangle (1.872,0.936);
+\fill[red] (0.156,0.936) rectangle (0.312,0.858);
+\fill[black] (0.312,0.936) rectangle (0.702,0.858);
+\fill[red] (0.702,0.936) rectangle (0.858,0.858);
+\fill[red] (1.014,0.936) rectangle (1.170,0.858);
+\fill[black] (1.170,0.936) rectangle (1.716,0.858);
+\fill[red] (1.716,0.936) rectangle (1.872,0.858);
+\fill[red] (0.156,0.858) rectangle (0.312,0.780);
+\fill[black] (0.312,0.858) rectangle (0.702,0.780);
+\fill[red] (0.702,0.858) rectangle (0.858,0.780);
+\fill[red] (1.092,0.858) rectangle (1.248,0.780);
+\fill[black] (1.248,0.858) rectangle (1.794,0.780);
+\fill[red] (1.794,0.858) rectangle (1.950,0.780);
+\fill[red] (0.156,0.780) rectangle (0.312,0.702);
+\fill[black] (0.312,0.780) rectangle (0.702,0.702);
+\fill[red] (0.702,0.780) rectangle (0.858,0.702);
+\fill[red] (1.092,0.780) rectangle (1.248,0.702);
+\fill[black] (1.248,0.780) rectangle (1.794,0.702);
+\fill[red] (1.794,0.780) rectangle (1.950,0.702);
+\fill[red] (0.234,0.702) rectangle (0.780,0.624);
+\fill[red] (1.170,0.702) rectangle (1.872,0.624);
+\fill[red] (0.312,0.624) rectangle (0.702,0.546);
+\fill[red] (1.248,0.624) rectangle (1.794,0.546);
+\end{scope}
+\end{tikzpicture}
+\caption{La lettre « R » à 30 pixels de haut, telle que produite par les trois polices (pixels réels du programme) : contour seul, remplie, remplie avec bordure rouge.}
+\label{fig:pixels}
+\end{figure}
+
+\subsection{Fenêtres SDL3 et programme principal}
+SDL3 diffère de SDL2 sur plusieurs points qui nous concernent : \code{SDL\_Init} renvoie un booléen, \code{SDL\_CreateWindow} ne prend plus de position (nous appelons \code{SDL\_SetWindowPosition}), l'affichage d'une texture se fait avec \code{SDL\_RenderTexture}, et les événements s'appellent \code{SDL\_EVENT\_QUIT}, \code{SDL\_EVENT\_WINDOW\_CLOSE\_REQUESTED} et \code{SDL\_EVENT\_KEY\_DOWN}. Notre classe \code{Sdl} fabrique une texture au format \code{SDL\_PIXELFORMAT\_RGBA32}, qui correspond à l'ordre des octets de nos bitmaps (R, G, B, A), et ne la met à jour que si l'image a changé.
+
+La classe \code{AlphabetView} dessine les 26 lettres d'une police, les range sur une grille de 13 colonnes, crée une fenêtre à la bonne taille et y affiche le résultat. Le programme principal crée une vue par police et boucle sur \code{Sdl::pollEvents} ; fermer une fenêtre ou appuyer sur Échap quitte le programme. Un argument facultatif donne la hauteur des lettres (entre 10 et 300 pixels, 64 par défaut) :
+\begin{lstlisting}[numbers=none]
+./prog        # lettres de 64 pixels
+./prog 120    # lettres de 120 pixels
+\end{lstlisting}
+
+%====================================================================
+\section{Problèmes techniques et solutions}
+\paragraph{Remplir sans boucher les trous.} Une première idée est de « verser de la peinture » depuis l'extérieur et de considérer comme intérieur tout ce que la peinture n'atteint pas. Cela échoue dès qu'une lettre a un trou (A, B, D, O, P, Q, R) : le trou, lui aussi inaccessible depuis l'extérieur, serait rempli. Nous avons donc choisi le remplissage par lignes avec la règle pair-impair, qui traite naturellement trous et lettres à plusieurs contours.
+
+\paragraph{Des contours sans chevauchement.} Avec la règle pair-impair, deux formes qui se recouvrent s'annulent dans la zone commune. De plus, le tracé du contour montrerait les traits intérieurs. Chaque lettre est donc dessinée comme un contour extérieur unique (plus ses trous), sans recouvrement : le « K », le « R » ou le « Q » ont été construits en fusionnant à la main les arêtes des traits.
+
+\paragraph{Un bitmap trop étroit pour le « Q ».} Un test automatique vérifiant que tous les points de chaque glyphe restent dans leur boîte déclarée a révélé que la queue du « Q » dépassait de six unités à droite : la bordure rouge y aurait été coupée. Nous avons corrigé la largeur déclarée (72) ; la hauteur de boîte (120) prévoit aussi le dépassement sous la ligne de base.
+
+\paragraph{Cohérence entre contour et remplissage.} Le contour se trace sur des pixels entiers alors que le remplissage teste le centre des pixels. Nous avons fixé une convention unique : le pixel $(i,j)$ occupe $[i,i+1[\times[j,j+1[$ et son centre est $(i+\tfrac12,j+\tfrac12)$ ; un point réel est associé au pixel qui le contient. Les deux tracés coïncident ainsi à moins d'un pixel.
+
+\paragraph{Plusieurs fenêtres et SDL.} SDL ne doit être initialisée qu'une fois et fermée quand plus aucune fenêtre n'existe. Un compteur d'instances dans \code{Sdl} règle ce point ; un destructeur robuste (\code{close}) libère texture, moteur de dessin et fenêtre même si la construction a échoué à moitié. Les événements sont lus par une seule fonction statique pour éviter qu'une fenêtre « vole » les événements d'une autre.
+
+\paragraph{Limite de 50 lignes.} Les algorithmes ont été découpés en petites fonctions (\code{crossings}, \code{fillSpan}, \code{PathReader::execute}, \dots). La plus longue fonction du projet fait 32 lignes (mesure faite avec l'outil \code{lizard}).
+
+\paragraph{Portabilité.} Le code ne dépend d'aucun outil d'environnement de développement : sources en ASCII (pas de problème d'encodage), seules les fonctionnalités de C++11 sont utilisées, les valeurs constantes de classe sont renvoyées par des fonctions pour éviter toute définition séparée, et SDL3 n'est utilisée que dans \code{Sdl}. Le projet compile avec la commande imposée, sans avertissement.
+
+%====================================================================
+\section{Tests et validation}
+Nous avons vérifié :
+\begin{itemize}
+  \item que les points calculés par \code{flatten} sont bien sur la courbe exacte (comparaison avec la formule de $B(t)$ : écart inférieur à $4\cdot10^{-4}$, limite de précision du test) et que \code{split} redonne le point $B(t)$ attendu ;
+  \item que les 26 glyphes sont formés de contours fermés et restent dans leur boîte, et que les erreurs (lettre inconnue, hauteur nulle, description de glyphe incorrecte) lèvent bien une exception ;
+  \item que les trois polices n'emploient que les couleurs prévues (noir/blanc pour les deux premières, noir/blanc/rouge pour la troisième) et que la bordure mesure exactement deux pixels ;
+  \item que l'image affichée dans une fenêtre est identique pixel pour pixel au bitmap, que la fermeture d'une fenêtre ou la touche Échap quitte la boucle, et que SDL est correctement initialisée puis fermée ;
+  \item que le programme ne produit aucune erreur lors d'une exécution avec les détecteurs d'erreurs mémoire et de comportements indéfinis (\code{-fsanitize=address,undefined}) ;
+  \item que Doxygen ne signale aucun élément non documenté.
+\end{itemize}
+
+%====================================================================
+\section{Conclusion et améliorations possibles}
+Le programme répond au sujet : les 26 majuscules sont décrites par des courbes de Bézier, tracées avec l'algorithme de de Casteljau, et rendues dans trois styles de bitmap affichés dans trois fenêtres grâce à la classe \code{Sdl}. La conception par héritage (chaque police ajoute une étape à la précédente) et l'isolation de SDL dans une seule classe rendent le code simple à faire évoluer.
+
+Parmi les améliorations possibles : un lissage des bords (anti-crénelage), l'ajout des minuscules et des chiffres (il suffit d'ajouter des définitions dans \code{Alphabet.cpp}), une approximation plus fine des cercles avec huit courbes comme dans l'énoncé, ou l'écriture de mots complets avec gestion de l'espacement entre lettres.
+
+\end{document}
