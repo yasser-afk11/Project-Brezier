@@ -1,0 +1,35 @@
+# Doxyfile du projet "Courbes de Bezier et police de caracteres".
+# Generation de la documentation :  doxygen Doxyfile
+# Le resultat est cree dans le sous-repertoire doc/ (ouvrir doc/html/index.html).
+
+PROJECT_NAME           = "Courbes de Bezier et police de caracteres"
+PROJECT_BRIEF          = "Projet PAP ENSIIE 2A 2026-2027 : polices de caracteres en courbes de Bezier, affichees avec SDL3"
+OUTPUT_DIRECTORY       = doc
+OUTPUT_LANGUAGE        = French
+INPUT_ENCODING         = UTF-8
+
+# Fichiers a documenter : tous les .h et .cpp du repertoire courant
+INPUT                  = .
+FILE_PATTERNS          = *.h *.cpp
+RECURSIVE              = NO
+EXCLUDE_PATTERNS       = doc/*
+
+# On documente aussi ce qui est prive, statique ou dans un espace de noms anonyme
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+EXTRACT_ANON_NSPACES   = YES
+JAVADOC_AUTOBRIEF      = YES
+
+# On veut etre prevenu si quelque chose n'est pas documente
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = YES
+
+# Format de sortie
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+SOURCE_BROWSER         = YES
+HAVE_DOT               = NO
