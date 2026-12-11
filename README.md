@@ -6,7 +6,7 @@ hiii anw,
 
 ## Seconde thing IMPORTANT :
 The whole project is built and tested. It compiles with your teacher's exact g++ command with zero warnings.
-Test with g++ yourself, since that is what your teacher uses. On Windows that means WSL or MSYS2, and I can help you set that up.
+Test with g++ yourself, since that is what your teacher uses. On Windows that means WSL or MSYS2.
 
 ## How to run it in Visual Studio
 
